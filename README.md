@@ -48,11 +48,17 @@ curl -L -o TimGM6mb.sf2 [https://raw.githubusercontent.com/musescore/MuseScore/m
 ## 编译与运行
 
 
-### non 
+### nob 
 可使用 c 单文件库 nob.h 提供的功能进行编译
 ```bash
+# linux
 $ cc -o nob nob.c
 $ ./nob
+./build/visualizer ./resources/TimGM6mb.sf2 ./resources/LightningStrikes.mid
+# windows
+$ cc -o nob.exe nob.c
+$ ./nob.exe
+./build/visualizer.exe ./resources/TimGM6mb.sf2 ./resources/LightningStrikes.mid
 ```
 
 ### Linux (GCC)
@@ -61,18 +67,18 @@ $ ./nob
 
 ```bash
 gcc visualizer.c -o visualizer -O2 -L. -lraylib -lGL -lm -lpthread -ldl -lrt -lX11
-./visualizer ./resources/TimGM6mb.sf2 ./resources/LightningStrikes.mid
+./build/visualizer ./resources/TimGM6mb.sf2 ./resources/LightningStrikes.mid
 ```
 
 ### Windows (MinGW-w64)
 
 ```bash
 gcc visualizer.c -o visualizer.exe -L. -O2 -lraylib -lopengl32 -lgdi32 -lwinmm
-visualizer.exe ./resources/TimGM6mb.sf2 ./resources/LightningStrikes.mid
+./build/visualizer.exe ./resources/TimGM6mb.sf2 ./resources/LightningStrikes.mid
 ```
 
 ### macOS (Clang)
 
 ```bash
 clang visualizer.c -o visualizer -O2 -L. -lraylib -framework OpenGL -framework Cocoa -framework IOKit -framework CoreVideo
-./visualizer ./resources/TimGM6mb
+./build/visualizer ./resources/TimGM6mb

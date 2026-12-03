@@ -16,13 +16,6 @@ static void usage(void)
     flag_print_options(stderr);
 }
 
-void cc(void){
-    cmd_append(&cmd, "cc");
-    cmd_append(&cmd, "-Wall");
-    cmd_append(&cmd, "-Wextra");
-    cmd_append(&cmd, "-ggdb");
-}
-
 int main(int argc, char **argv)
 {
     GO_REBUILD_URSELF(argc, argv);
@@ -52,14 +45,31 @@ int main(int argc, char **argv)
     // `if (!nob_function()) return;`
     if (!nob_mkdir_if_not_exists(BUILD_FOLDER)) return 1;
 
-    cc();
-    cmd_append(&cmd, "-I./raylib-5.5_linux_amd64/include/", "-I.");
-    cmd_append(&cmd, "-o", BUILD_FOLDER"visualizer", SRC_FOLDER"visualizer.c");
-    cmd_append(&cmd, "-L./raylib-5.5_linux_amd64/lib/");
-    cmd_append(&cmd, "-lm", "-ldl", "-lpthread");
-    cmd_append(&cmd, "-l:libraylib.a");
+    #ifdef _WIN32
+        cmd_append(&cmd, "gcc");
+        cmd_append(&cmd, "-Wall", "-Wextra", "-ggdb");
+        cmd_append(&cmd, "-I./raylib-5.5_win64_mingw-w64/include/", "-I.");
+        cmd_append(&cmd, "-o", BUILD_FOLDER"visualizer.exe", SRC_FOLDER"visualizer.c");
+        cmd_append(&cmd, "-L./raylib-5.5_win64_mingw-w64/lib/");
+        
+        // 1. 强制静态链接 raylib（对应 libraylib.a）
+        cmd_append(&cmd, "-l:libraylib.a");
+        
+        // 2. Windows 图形与多媒体底层系统库（动态链接至系统自带 DLL，顺序必须在 raylib 之后）
+        cmd_append(&cmd, "-lopengl32", "-lgdi32", "-lwinmm");
+        
+        // 3. 静态链接 MinGW 运行时库，防止运行时报缺少 libwinpthread-1.dll / libgcc_s_seh-1.dll
+        cmd_append(&cmd, "-static-libgcc", "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic");
+    #else
+        cmd_append(&cmd, "cc");
+        cmd_append(&cmd, "-Wall", "-Wextra", "-ggdb");
+        cmd_append(&cmd, "-I./raylib-5.5_linux_amd64/include/", "-I.");
+        cmd_append(&cmd, "-o", BUILD_FOLDER"visualizer", SRC_FOLDER"visualizer.c");
+        cmd_append(&cmd, "-L./raylib-5.5_linux_amd64/lib/");
+        cmd_append(&cmd, "-l:libraylib.a");
+        cmd_append(&cmd, "-lm", "-ldl", "-lpthread");
+    #endif
 
-    // nob_cc(&cmd);
     // nob_cc_flags(&cmd);
     // nob_cc_output(&cmd, BUILD_FOLDER "visualizer");
     // nob_cc_inputs(&cmd, SRC_FOLDER "visualizer.c");
