@@ -1,4 +1,5 @@
 #include "raylib.h"
+#include "rlgl.h"
 
 #define TSF_IMPLEMENTATION
 #include "tsf.h"
@@ -210,14 +211,218 @@ static void CopySafeFileName(char* dest, size_t destSize, const char* path) {
     dest[destSize - 1] = '\0';
 }
 
+static Color LerpColor(Color a, Color b, float t) {
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return (Color){
+        (unsigned char)(a.r + (b.r - a.r) * t),
+        (unsigned char)(a.g + (b.g - a.g) * t),
+        (unsigned char)(a.b + (b.b - a.b) * t),
+        (unsigned char)(a.a + (b.a - a.a) * t)
+    };
+}
+
 static Color GetNoteColor(int channel, bool isBlackKey) {
     Color c = GetChannelColor(channel);
     if (!isBlackKey) return c;
-    // 黑键音符采用对应通道色的深色高对比变体，便于区分声部且保留明暗层次
-    unsigned char r = (unsigned char)fmaxf(28.0f, c.r * 0.56f);
-    unsigned char g = (unsigned char)fmaxf(28.0f, c.g * 0.56f);
-    unsigned char b = (unsigned char)fmaxf(28.0f, c.b * 0.56f);
-    return (Color){ r, g, b, c.a };
+    // 黑键采用高饱和度深宝石色调，保留色相微偏移以彻底消除发灰感
+    Vector3 hsv = ColorToHSV(c);
+    float hue = fmodf(hsv.x + 12.0f, 360.0f);
+    float sat = fminf(1.0f, hsv.y * 1.15f + 0.08f);
+    float val = hsv.z * 0.68f;
+    Color jewel = ColorFromHSV(hue, sat, val);
+    jewel.a = c.a;
+    return jewel;
+}
+
+typedef struct {
+    Color glowCol;
+    Color bodyTop;
+    Color bodyBottom;
+    Color rimCol;
+    Color wickTop;
+    Color wickBottom;
+    Color capCol;
+} CrystalBarColors;
+
+static CrystalBarColors ComputeCrystalColors(int channel, bool isBlack, float velocity, bool hitting) {
+    float vel = fmaxf(0.0f, fminf(1.0f, velocity));
+    float velBoost = 0.78f + 0.22f * vel;
+    Color base = GetNoteColor(channel, isBlack);
+    Vector3 hsv = ColorToHSV(base);
+
+    // 顶部：色相微偏移 + 半透明深邃玻璃尾端
+    float topHue = fmodf(hsv.x + (isBlack ? 30.0f : 22.0f), 360.0f);
+    float topSat = fminf(1.0f, hsv.y * 1.10f + 0.05f);
+    float topVal = hsv.z * (isBlack ? 0.52f : 0.62f);
+    Color bodyTop = ColorFromHSV(topHue, topSat, topVal);
+    bodyTop.a = (unsigned char)fminf(220.0f, ((isBlack ? 165.0f : 152.0f) + (hitting ? 28.0f : 0.0f)) * velBoost);
+
+    // 底部：反向微偏移 + 亮白折射质感
+    float botHue = fmodf(hsv.x + 360.0f - 6.0f, 360.0f);
+    float botSat = hsv.y * (isBlack ? 0.85f : 0.78f);
+    float botVal = fminf(1.0f, hsv.z * (isBlack ? 1.05f : 1.08f) + (hitting ? 0.14f : 0.06f));
+    Color bodyBotRaw = ColorFromHSV(botHue, botSat, botVal);
+    Color bodyBottom = LerpColor(bodyBotRaw, WHITE, hitting ? 0.32f : 0.16f);
+    bodyBottom.a = (unsigned char)fminf(255.0f, (228.0f + (hitting ? 27.0f : 0.0f)) * velBoost);
+
+    // 外发光晕（常规 Alpha ≈ 35，撞击时增亮）
+    Color glow = ColorFromHSV(hsv.x, fminf(1.0f, hsv.y * 0.95f), fminf(1.0f, hsv.z * 1.12f));
+    glow.a = (unsigned char)fminf(85.0f, (hitting ? 62.0f : 35.0f) * velBoost);
+
+    // 切面反光描边
+    Color rim = LerpColor(base, WHITE, hitting ? 0.68f : 0.44f);
+    rim.a = (unsigned char)fminf(240.0f, (hitting ? 185.0f : (isBlack ? 115.0f : 98.0f)) * velBoost);
+
+    // 顶层中央渐隐灯芯 & 底部纯白起音亮斑端盖
+    Color wickTop = Fade(WHITE, 0.04f);
+    Color wickBottom = Fade(WHITE, fminf(1.0f, (hitting ? 0.88f : (isBlack ? 0.56f : 0.66f)) * velBoost));
+    Color capCol = Fade(WHITE, fminf(1.0f, (hitting ? 0.98f : (isBlack ? 0.76f : 0.86f)) * velBoost));
+
+    return (CrystalBarColors){ glow, bodyTop, bodyBottom, rim, wickTop, wickBottom, capCol };
+}
+
+static void DrawRectangleRoundedGradientV(Rectangle rec, float radius, int segments, Color topColor, Color bottomColor) {
+    if (rec.width <= 0.0f || rec.height <= 0.0f) return;
+    if (segments < 1) segments = 1;
+    if (segments > 8) segments = 8;
+
+    float r = fminf(radius, fminf(rec.width * 0.5f, rec.height * 0.5f));
+    if (r < 0.5f) {
+        rlCheckRenderBatchLimit(6);
+        rlSetTexture(0);
+        rlBegin(RL_TRIANGLES);
+        rlColor4ub(topColor.r, topColor.g, topColor.b, topColor.a);
+        rlVertex2f(rec.x, rec.y);
+        rlColor4ub(bottomColor.r, bottomColor.g, bottomColor.b, bottomColor.a);
+        rlVertex2f(rec.x, rec.y + rec.height);
+        rlVertex2f(rec.x + rec.width, rec.y + rec.height);
+
+        rlColor4ub(topColor.r, topColor.g, topColor.b, topColor.a);
+        rlVertex2f(rec.x, rec.y);
+        rlColor4ub(bottomColor.r, bottomColor.g, bottomColor.b, bottomColor.a);
+        rlVertex2f(rec.x + rec.width, rec.y + rec.height);
+        rlColor4ub(topColor.r, topColor.g, topColor.b, topColor.a);
+        rlVertex2f(rec.x + rec.width, rec.y);
+        rlEnd();
+        return;
+    }
+
+    Vector2 pts[64];
+    int n = 0;
+    const Vector2 centers[4] = {
+        { rec.x + rec.width - r, rec.y + rec.height - r }, // 右下 0 -> 90
+        { rec.x + r,             rec.y + rec.height - r }, // 左下 90 -> 180
+        { rec.x + r,             rec.y + r },              // 左上 180 -> 270
+        { rec.x + rec.width - r, rec.y + r }               // 右上 270 -> 360
+    };
+    const float startAngles[4] = { 0.0f, 90.0f, 180.0f, 270.0f };
+
+    for (int corner = 0; corner < 4; corner++) {
+        for (int s = 0; s <= segments; s++) {
+            float deg = startAngles[corner] + (90.0f * (float)s / (float)segments);
+            float rad = deg * DEG2RAD;
+            pts[n++] = (Vector2){
+                centers[corner].x + cosf(rad) * r,
+                centers[corner].y + sinf(rad) * r
+            };
+        }
+    }
+
+    Vector2 center = { rec.x + rec.width * 0.5f, rec.y + rec.height * 0.5f };
+    Color cMid = LerpColor(topColor, bottomColor, 0.5f);
+
+    rlCheckRenderBatchLimit(n * 3);
+    rlSetTexture(0);
+    rlBegin(RL_TRIANGLES);
+    for (int i = 0; i < n; i++) {
+        Vector2 p1 = pts[(i + 1) % n];
+        Vector2 p2 = pts[i];
+        float t1 = (p1.y - rec.y) / rec.height;
+        float t2 = (p2.y - rec.y) / rec.height;
+        Color c1 = LerpColor(topColor, bottomColor, t1);
+        Color c2 = LerpColor(topColor, bottomColor, t2);
+
+        rlColor4ub(cMid.r, cMid.g, cMid.b, cMid.a);
+        rlVertex2f(center.x, center.y);
+        rlColor4ub(c1.r, c1.g, c1.b, c1.a);
+        rlVertex2f(p1.x, p1.y);
+        rlColor4ub(c2.r, c2.g, c2.b, c2.a);
+        rlVertex2f(p2.x, p2.y);
+    }
+    rlEnd();
+}
+
+static void DrawCrystalBarGlow(Rectangle rect, bool isBlack, const CrystalBarColors* cc, bool hitting) {
+    float pad = (isBlack ? 3.0f : 4.0f) + (hitting ? 1.5f : 0.0f);
+    Rectangle outer = { rect.x - pad, rect.y - pad, rect.width + pad * 2.0f, rect.height + pad * 2.0f };
+    float minSide = fminf(outer.width, outer.height);
+    float outerRound = (minSide > 1.0f) ? fminf(0.45f, 12.0f / minSide) : 0.2f;
+    DrawRectangleRounded(outer, outerRound, 5, cc->glowCol);
+
+    if (hitting) {
+        float innerPad = pad * 0.45f;
+        Rectangle inner = { rect.x - innerPad, rect.y - innerPad, rect.width + innerPad * 2.0f, rect.height + innerPad * 2.0f };
+        float innerMin = fminf(inner.width, inner.height);
+        float innerRound = (innerMin > 1.0f) ? fminf(0.45f, 9.0f / innerMin) : 0.2f;
+        DrawRectangleRounded(inner, innerRound, 4, Fade(cc->glowCol, 0.55f));
+    }
+}
+
+static void DrawCrystalBarBodyAndTop(Rectangle rect, bool isBlack, const CrystalBarColors* cc, bool hitting) {
+    float minSide = fminf(rect.width, rect.height);
+    if (minSide <= 0.5f) return;
+
+    float radius = fminf(5.0f, minSide * 0.45f);
+    float roundness = fminf(1.0f, (2.0f * radius) / minSide);
+
+    // 中层：纵向双色色相微偏移玻璃主体 + 1px 高亮切面反光描边
+    DrawRectangleRoundedGradientV(rect, radius, 5, cc->bodyTop, cc->bodyBottom);
+    DrawRectangleRoundedLinesEx(rect, roundness, 5, 1.0f, cc->rimCol);
+
+    // 顶层 1：正中央白色渐变灯芯（底部亮、顶部渐隐）
+    if (rect.height >= 7.0f && rect.width >= 6.0f) {
+        float wickW = isBlack ? fmaxf(2.0f, rect.width * 0.22f) : fmaxf(2.5f, rect.width * 0.28f);
+        float wickH = rect.height - 5.0f;
+        if (wickH >= 3.0f) {
+            Rectangle wickRect = {
+                rect.x + (rect.width - wickW) * 0.5f,
+                rect.y + 2.0f,
+                wickW,
+                wickH
+            };
+            DrawRectangleRoundedGradientV(wickRect, wickW * 0.5f, 4, cc->wickTop, cc->wickBottom);
+        }
+    }
+
+    // 顶层 2：底部 4~6px 纯白高亮起音圆角端盖
+    float capH = fminf(hitting ? 6.0f : 5.0f, fmaxf(2.0f, rect.height * 0.45f));
+    if (rect.width >= 4.0f) {
+        Rectangle capRect = {
+            rect.x + 1.0f,
+            rect.y + rect.height - capH - 0.5f,
+            rect.width - 2.0f,
+            capH
+        };
+        DrawRectangleRoundedGradientV(capRect, fminf(3.0f, capH * 0.5f), 4, Fade(cc->capCol, 0.45f), cc->capCol);
+    }
+
+    if (hitting && rect.width >= 4.0f) {
+        Rectangle contact = { rect.x + 1.5f, rect.y + rect.height - 2.0f, rect.width - 3.0f, 2.0f };
+        DrawRectangleRounded(contact, 0.5f, 3, Fade(WHITE, 0.92f));
+    }
+}
+
+static void DrawMutedCrystalGhost(Rectangle rect, int channel, bool isBlack) {
+    float minSide = fminf(rect.width, rect.height);
+    if (minSide <= 0.5f) return;
+    Color base = GetNoteColor(channel, isBlack);
+    Color topG = { (unsigned char)(base.r * 0.35f), (unsigned char)(base.g * 0.35f), (unsigned char)(base.b * 0.35f), 22 };
+    Color botG = { (unsigned char)(base.r * 0.42f), (unsigned char)(base.g * 0.42f), (unsigned char)(base.b * 0.42f), 44 };
+    float radius = fminf(4.5f, minSide * 0.45f);
+    float roundness = fminf(1.0f, (2.0f * radius) / minSide);
+    DrawRectangleRoundedGradientV(rect, radius, 4, topG, botG);
+    DrawRectangleRoundedLinesEx(rect, roundness, 4, 1.0f, Fade(WHITE, 0.08f));
 }
 
 static bool IsChannelAudible(const AppContext* ctx, int ch) {
@@ -1186,8 +1391,7 @@ static void UpdateVisualEffects(AppContext* ctx, float dt) {
         for (int k = 21; k <= 108; k++) {
             bool pressed = ctx->keyPressed[k];
             int ch = ctx->keyChannel[k];
-            // 上升模式保持经典配色：黑键固定赛博粉，白键使用通道色
-            Color sparkColor = IsBlackKey(k) ? (Color){ 255, 75, 145, 255 } : GetChannelColor(ch);
+            Color sparkColor = GetNoteColor(ch, IsBlackKey(k));
             float centerX = ctx->layout.keyX[k] + ctx->layout.keyW[k] * 0.5f;
 
             int growingIdx = -1;
@@ -1283,66 +1487,137 @@ static void DrawBackgroundGrid(const AppContext* ctx) {
     }
 }
 
+static bool CalcFallingNoteRect(const AppContext* ctx, const SongNote* n, float kbY, float fallH,
+                                double now, Rectangle* outRect, bool* outHitting) {
+    float yTop = kbY - (float)((n->endMsec - now) * fallH / ctx->lookaheadMsec);
+    float yBottom = kbY - (float)((n->startMsec - now) * fallH / ctx->lookaheadMsec);
+
+    float drawTop = fmaxf(HUD_HEIGHT, yTop);
+    float drawBottom = fminf(kbY, yBottom);
+    float drawH = drawBottom - drawTop;
+    if (drawH <= 1.5f) return false;
+
+    // 在同键连奏音符间保留 2px 微间隙，保证端盖与玻璃描边清晰独立
+    if (yTop >= HUD_HEIGHT && drawH > 5.0f) {
+        drawTop += 2.0f;
+        drawH -= 2.0f;
+    }
+
+    *outRect = (Rectangle){
+        ctx->layout.keyX[n->key] + 1.2f,
+        drawTop,
+        ctx->layout.keyW[n->key] - 2.4f,
+        drawH
+    };
+    *outHitting = (n->startMsec <= now && n->endMsec >= now);
+    return true;
+}
+
 static void DrawFallingSynthesia(const AppContext* ctx) {
     float kbY = ctx->layout.keyboardY;
     float fallH = kbY - HUD_HEIGHT;
     double now = ctx->currentMsec;
     double winEnd = now + ctx->lookaheadMsec;
 
-    // 分两遍绘制：先白键后黑键，确保黑键音符条层级正确
+    // 分白键、黑键两遍绘制；每遍按「外发光晕合批 -> 主体玻璃与顶层高光」绘制
     for (int pass = 0; pass < 2; pass++) {
         bool drawBlack = (pass == 1);
+
+        // Sub-pass A: 底层外发光晕（BLEND_ADDITIVE 合批）
+        BeginBlendMode(BLEND_ADDITIVE);
         for (int i = 0; i < ctx->songNoteCount; i++) {
             const SongNote* n = &ctx->songNotes[i];
             if (n->startMsec > winEnd) break;
-            if (n->endMsec < now) continue;
-            if (n->key < 21 || n->key > 108) continue;
+            if (n->endMsec < now || n->key < 21 || n->key > 108) continue;
+            if (IsBlackKey(n->key) != drawBlack) continue;
+            if (!IsChannelAudible(ctx, n->channel)) continue;
 
-            bool isBlack = IsBlackKey(n->key);
-            if (isBlack != drawBlack) continue;
+            Rectangle rect;
+            bool hitting = false;
+            if (!CalcFallingNoteRect(ctx, n, kbY, fallH, now, &rect, &hitting)) continue;
+            CrystalBarColors cc = ComputeCrystalColors(n->channel, drawBlack, n->velocity, hitting);
+            DrawCrystalBarGlow(rect, drawBlack, &cc, hitting);
+        }
+        EndBlendMode();
 
-            float yTop = kbY - (float)((n->endMsec - now) * fallH / ctx->lookaheadMsec);
-            float yBottom = kbY - (float)((n->startMsec - now) * fallH / ctx->lookaheadMsec);
+        // Sub-pass B: 中层玻璃主体+描边 & 顶层中央灯芯+起音白端盖（或静音虚影）
+        for (int i = 0; i < ctx->songNoteCount; i++) {
+            const SongNote* n = &ctx->songNotes[i];
+            if (n->startMsec > winEnd) break;
+            if (n->endMsec < now || n->key < 21 || n->key > 108) continue;
+            if (IsBlackKey(n->key) != drawBlack) continue;
 
-            float drawTop = fmaxf(HUD_HEIGHT, yTop);
-            float drawBottom = fminf(kbY, yBottom);
-            float drawH = drawBottom - drawTop;
-            if (drawH <= 1.5f) continue;
+            Rectangle rect;
+            bool hitting = false;
+            if (!CalcFallingNoteRect(ctx, n, kbY, fallH, now, &rect, &hitting)) continue;
 
-            Rectangle rect = {
-                ctx->layout.keyX[n->key] + 1.2f,
-                drawTop,
-                ctx->layout.keyW[n->key] - 2.4f,
-                drawH
-            };
-
-            bool audible = IsChannelAudible(ctx, n->channel);
-            Color baseCol = GetNoteColor(n->channel, isBlack);
-
-            if (!audible) {
-                // 被静音 / 非独奏声部显示为低透明度暗色虚影
-                Color ghost = {
-                    (unsigned char)(baseCol.r * 0.42f),
-                    (unsigned char)(baseCol.g * 0.42f),
-                    (unsigned char)(baseCol.b * 0.42f),
-                    42
-                };
-                DrawRectangleRounded(rect, 0.28f, 4, ghost);
-                continue;
+            if (!IsChannelAudible(ctx, n->channel)) {
+                DrawMutedCrystalGhost(rect, n->channel, drawBlack);
+            } else {
+                CrystalBarColors cc = ComputeCrystalColors(n->channel, drawBlack, n->velocity, hitting);
+                DrawCrystalBarBodyAndTop(rect, drawBlack, &cc, hitting);
             }
+        }
+    }
+}
 
-            bool hitting = (n->startMsec <= now && n->endMsec >= now);
-            baseCol.a = hitting ? 255 : 230;
-            DrawRectangleRounded(rect, 0.28f, 5, baseCol);
+static bool CalcRisingBarRect(const AppContext* ctx, const NoteBar* bar, float kbY, Rectangle* outRect) {
+    if (!bar->active || bar->height < 2.0f) return false;
+    if (bar->key < 21 || bar->key > 108) return false;
 
-            if (rect.height > 6.0f && rect.width > 5.0f) {
-                Rectangle core = { rect.x + rect.width * 0.26f, rect.y + 2.0f, rect.width * 0.48f, rect.height - 4.0f };
-                float coreAlpha = hitting ? 0.62f : (isBlack ? 0.26f : 0.44f);
-                DrawRectangleRounded(core, 0.3f, 4, Fade(WHITE, coreAlpha));
-            }
+    float drawTop = fmaxf(HUD_HEIGHT, bar->y);
+    float drawBottom = fminf(kbY, bar->y + bar->height);
+    float drawH = drawBottom - drawTop;
+    if (drawH <= 1.5f) return false;
 
-            if (isBlack) {
-                DrawRectangleRoundedLinesEx(rect, 0.28f, 5, 1.0f, Fade(GetChannelColor(n->channel), hitting ? 0.92f : 0.48f));
+    if (!bar->growing && bar->y >= HUD_HEIGHT && drawH > 5.0f) {
+        drawTop += 2.0f;
+        drawH -= 2.0f;
+    }
+
+    *outRect = (Rectangle){
+        ctx->layout.keyX[bar->key] + 1.2f,
+        drawTop,
+        ctx->layout.keyW[bar->key] - 2.4f,
+        drawH
+    };
+    return true;
+}
+
+static void DrawRisingWaterfall(const AppContext* ctx) {
+    float kbY = ctx->layout.keyboardY;
+
+    for (int pass = 0; pass < 2; pass++) {
+        bool drawBlack = (pass == 1);
+
+        // Sub-pass A: 底层外发光晕（BLEND_ADDITIVE 合批）
+        BeginBlendMode(BLEND_ADDITIVE);
+        for (int i = 0; i < MAX_BARS; i++) {
+            const NoteBar* bar = &ctx->bars[i];
+            Rectangle rect;
+            if (!CalcRisingBarRect(ctx, bar, kbY, &rect)) continue;
+            if (IsBlackKey(bar->key) != drawBlack) continue;
+            if (!IsChannelAudible(ctx, bar->channel)) continue;
+
+            float vel = fmaxf(0.35f, bar->velocity);
+            CrystalBarColors cc = ComputeCrystalColors(bar->channel, drawBlack, vel, bar->growing);
+            DrawCrystalBarGlow(rect, drawBlack, &cc, bar->growing);
+        }
+        EndBlendMode();
+
+        // Sub-pass B: 中层玻璃主体+描边 & 顶层灯芯+起音端盖
+        for (int i = 0; i < MAX_BARS; i++) {
+            const NoteBar* bar = &ctx->bars[i];
+            Rectangle rect;
+            if (!CalcRisingBarRect(ctx, bar, kbY, &rect)) continue;
+            if (IsBlackKey(bar->key) != drawBlack) continue;
+
+            if (!IsChannelAudible(ctx, bar->channel)) {
+                DrawMutedCrystalGhost(rect, bar->channel, drawBlack);
+            } else {
+                float vel = fmaxf(0.35f, bar->velocity);
+                CrystalBarColors cc = ComputeCrystalColors(bar->channel, drawBlack, vel, bar->growing);
+                DrawCrystalBarBodyAndTop(rect, drawBlack, &cc, bar->growing);
             }
         }
     }
@@ -1354,23 +1629,7 @@ static void DrawWaterfallAndParticles(const AppContext* ctx) {
     if (ctx->viewMode == VIEW_FALLING) {
         DrawFallingSynthesia(ctx);
     } else {
-        // 经典向上生长瀑布流光条（按 16 通道独立着色）
-        for (int i = 0; i < MAX_BARS; i++) {
-            if (!ctx->bars[i].active || ctx->bars[i].height < 4.0f) continue;
-            int k = ctx->bars[i].key;
-            Color baseCol = IsBlackKey(k) ? (Color){ 255, 75, 145, 235 } : GetChannelColor(ctx->bars[i].channel);
-            baseCol.a = 235;
-
-            float drawBottom = fminf(kbY, ctx->bars[i].y + ctx->bars[i].height);
-            float drawHeight = drawBottom - ctx->bars[i].y;
-            if (drawHeight <= 0) continue;
-
-            Rectangle rect = { ctx->layout.keyX[k] + 1.5f, ctx->bars[i].y, ctx->layout.keyW[k] - 3.0f, drawHeight };
-            DrawRectangleRounded(rect, 0.3f, 6, baseCol);
-
-            Rectangle core = { rect.x + rect.width * 0.28f, rect.y + 2, rect.width * 0.44f, drawHeight - 4 };
-            if (core.height > 4) DrawRectangleRounded(core, 0.3f, 4, Fade(WHITE, 0.48f));
-        }
+        DrawRisingWaterfall(ctx);
     }
 
     // 叠加混合特效层（按对应通道颜色发光）
@@ -1379,9 +1638,7 @@ static void DrawWaterfallAndParticles(const AppContext* ctx) {
 
     for (int k = 21; k <= 108; k++) {
         if (ctx->keyGlow[k] > 0.01f) {
-            Color glow = (ctx->viewMode == VIEW_FALLING)
-                             ? GetNoteColor(ctx->keyChannel[k], IsBlackKey(k))
-                             : (IsBlackKey(k) ? (Color){ 255, 70, 140, 255 } : GetChannelColor(ctx->keyChannel[k]));
+            Color glow = GetNoteColor(ctx->keyChannel[k], IsBlackKey(k));
             glow.a = (unsigned char)(160 * ctx->keyGlow[k]);
             DrawCircleGradient((int)(ctx->layout.keyX[k] + ctx->layout.keyW[k] * 0.5f), (int)kbY, ctx->layout.keyW[k] * 1.5f, glow, BLANK);
         }
@@ -1422,7 +1679,7 @@ static void DrawPianoKeyboard(const AppContext* ctx) {
         DrawRectangleRec((Rectangle){ ctx->layout.keyX[k], kbY + pressOffset, ctx->layout.keyW[k] - 1, KEYBOARD_HEIGHT - 6.0f }, keyColor);
     }
 
-    // 立体黑键（下落模式使用对应通道色高对比高亮；上升模式保留赛博粉高亮）
+    // 立体黑键（按下时使用对应通道高饱和高亮）
     for (int k = 21; k <= 108; k++) {
         if (!IsBlackKey(k)) continue;
         float glow = ctx->keyGlow[k];
@@ -1430,9 +1687,7 @@ static void DrawPianoKeyboard(const AppContext* ctx) {
         float pressOffset = ctx->keyPressed[k] ? 2.5f : (glow * 1.5f);
 
         DrawRectangleRounded((Rectangle){ ctx->layout.keyX[k] + 2, kbY + 2, ctx->layout.keyW[k], h }, 0.15f, 4, Fade(BLACK, 0.5f));
-        Color targetCol = (ctx->viewMode == VIEW_FALLING)
-                              ? GetChannelColor(ctx->keyChannel[k])
-                              : (Color){ 255, 75, 145, 255 };
+        Color targetCol = GetChannelColor(ctx->keyChannel[k]);
         Color keyColor = {
             (unsigned char)(26 + (targetCol.r * 0.85f - 26.0f) * glow),
             (unsigned char)(28 + (targetCol.g * 0.85f - 28.0f) * glow),
