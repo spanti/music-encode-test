@@ -6,17 +6,40 @@
 
 ## 核心特性
 
-* **零依赖单文件架构**：除 `raylib` 外，仅依赖两个纯头文件库 `tsf.h`（TinySoundFont）与 `tml.h`（TinyMidiLoader），单文件即可直接编译。
+* **零依赖单文件架构**：主程序全部逻辑与纯 raylib 即时模式 UI 均实现于单个源文件 [`src/visualizer.c`](src/visualizer.c) 中，除 `raylib` 外仅依赖纯头文件库 `tsf.h`（TinySoundFont）与 `tml.h`（TinyMidiLoader）。
 * **多轨 SoundFont 波表合成**：完整解析标准 `.mid` 事件（音符开关、力度、弯音轮、控制器、多通道乐器切换及第 10 通道打击乐鼓组），实时渲染 44.1kHz 32 位浮点立体声输出。
-* **Synthesia 风格实时瀑布流与特效**：
-  * **88 键立体钢琴键盘**（MIDI 键号 21 ~ 108），支持物理下沉按压反馈与余晖衰减。
-  * **霓虹瀑布流光条**，搭配八度辅助网格线（`C1` ~ `C8`）。
-  * **叠加混合（Additive Blend）粒子特效**：琴键触发瞬间迸发扩散能量波纹（Ripple）与带重力抛物线轨迹的火花微粒（Spark）。
-  * **实时复音能量条**：基于 `tsf_active_voice_count()` 动态展示当前并发发声的复音数量。
+* **经典下落式 Synthesia 与双模式瀑布流**：
+  * **双视图热切换**：默认进入**经典下落式 Synthesia 视图**（预解析全曲音符起止时间与变速节拍/小节参考线），保留原**向上生长瀑布流**，支持快捷键 `M` 或 HUD 按钮实时切换（`FALLING / RISING`）。
+  * **88 键立体钢琴键盘**（MIDI 键号 21 ~ 108），支持物理下沉按压反馈、余晖衰减与可调下落视野窗口（`[-]` / `[=]`，默认 `2.5s`）。
+  * **16 通道独立配色与分层显示**：白键音符按 16 通道独立着色，黑键音符及黑键高亮采用对应通道色的深色高对比变体；静音/非独奏声部显示为低透明度暗色虚影。
+  * **叠加混合（Additive Blend）粒子特效**：琴键触发瞬间迸发扩散能量波纹（Ripple）与带重力抛物线轨迹的火花微粒（Spark），搭配实时频谱示波器与 `tsf_active_voice_count()` 复音能量条。
+* **UI 实时乐器音色锁定/替换与混音器**：
+  * **可折叠半透明悬浮面板**：按 `Tab` / `I`、点击 HUD `TIMBRE [I]` 按钮或直接点击 HUD 左侧 16 通道微型色块即可打开并定位到对应通道，不遮挡底部 88 键钢琴。
+  * **单通道 & 全局替换**：支持 `CH 1 ~ 16` 单通道独立音色替换锁定（`[L]`）、静音（`[M]`）、独奏（`[S]`），以及一键全局替换全部旋律通道（自动跳过 `CH 10` 鼓组）和一键重置（`RESET ALL`）。
+  * **SF2 音色检索与智能热切换**：滚轮浏览当前 `.sf2` 完整音色列表，支持关键词实时搜索过滤，点击即生效并自动锁定；拖放新 `.mid` 时保留当前锁定，拖放新 `.sf2` 时自动重置全部锁定。
 * **全功能交互体验**：
-  * **拖放热切换**：直接将本地的 `.mid` / `.midi` 或 `.sf2` 文件拖入窗口即可无缝切换乐曲或实时更换音色库。
-  * **鼠标虚拟弹琴**：支持直接点击或按住鼠标左键在屏幕琴键上滑奏（Glissando）发声并触发视觉特效。
+  * **拖放热切换**：直接将本地的 `.mid` / `.midi` 或 `.sf2` 文件拖入窗口即可无缝切换乐曲或更换音色库。
+  * **鼠标实时试听弹琴**：点击或按住鼠标左键在底部琴键滑奏（Glissando），自动跟随当前选中通道或全局锁定音色发声并触发粒子特效。
   * **可交互进度条与播放控制**：支持鼠标点击/拖拽进度条任意跳转（Seek）、倍速练琴（保持音高不变）、音量调节与单曲循环。
+
+---
+
+## 快捷键与交互说明
+
+| 按键 / 操作 | 功能 |
+| :--- | :--- |
+| `Space` | 暂停 / 继续播放 |
+| `←` / `→` | 快退 / 快进 5 秒 |
+| `↑` / `↓` | 提高 / 降低主音量 |
+| `1` / `2` / `3` | 切换倍速（`0.5x` / `1.0x` / `1.5x`） |
+| `L` | 开启 / 关闭单曲循环 |
+| `M` 或 HUD 按钮 | 切换 **经典下落式（FALLING）** / **向上瀑布流（RISING）** |
+| `-` / `=` | 调慢 / 调快下落速度（调整前瞻窗口 `0.8s ~ 6.0s`） |
+| `Tab` / `I` / HUD 通道色块 | 打开或收起 **音色锁定与混音面板**（并定位到对应通道） |
+| `ESC` | 退出搜索输入聚焦 / 关闭音色面板 |
+| 鼠标点击 / 拖拽进度条 | 任意跳转播放进度 |
+| 鼠标点击 / 滑奏底部钢琴 | 使用当前选中通道（或全局锁定）音色实时试听 |
+| 拖入 `.mid` / `.sf2` 文件 | 热切换乐曲（保留锁定）或热更换音色库（重置锁定） |
 
 ---
 
@@ -25,11 +48,11 @@
 在编译前，请确保项目目录下包含以下文件：
 
 ```text
-├── visualizer.c       # 主程序源码（单文件模块化实现）
+├── src/visualizer.c   # 主程序源码（单文件模块化实现）
+├── nob.c / nob.h      # 单文件构建脚本
 ├── tsf.h              # TinySoundFont 单头文件波表合成库
 ├── tml.h              # TinyMidiLoader 单头文件 MIDI 解析库
-├── TimGM6mb.sf2       # 默认通用 MIDI 音色库（或任意自定义 .sf2 文件）
-└── song.mid           # 默认播放的 MIDI 乐谱文件
+└── resources/         # 默认音色库 (.sf2) 与示例 MIDI (.mid)
 ```
 
 ### 一键下载依赖与默认音色库
@@ -80,5 +103,6 @@ gcc visualizer.c -o visualizer.exe -L. -O2 -lraylib -lopengl32 -lgdi32 -lwinmm
 ### macOS (Clang)
 
 ```bash
-clang visualizer.c -o visualizer -O2 -L. -lraylib -framework OpenGL -framework Cocoa -framework IOKit -framework CoreVideo
-./build/visualizer ./resources/TimGM6mb
+clang src/visualizer.c -o visualizer -O2 -L. -lraylib -framework OpenGL -framework Cocoa -framework IOKit -framework CoreVideo
+./visualizer ./resources/TimGM6mb.sf2 ./resources/LightningStrikes.mid
+```
