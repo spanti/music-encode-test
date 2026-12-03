@@ -3,6 +3,10 @@
 #define FLAG_IMPLEMENTATION
 #include "flag.h"
 
+// Some folder paths that we use throughout the build process.
+#define BUILD_FOLDER "build/"
+#define SRC_FOLDER   "src/"
+
 Cmd cmd = {0};
 
 static void usage(void)
@@ -39,18 +43,28 @@ int main(int argc, char **argv)
         return 0;
     }
 
+    // It's better to keep all the building artifacts in a separate build folder. Let's create it if it
+    // does not exist yet.
+    //
+    // Majority of the nob command return bool which indicates whether operation has failed or not (true -
+    // success, false - failure). If the operation returned false you don't need to log anything, the
+    // convention is usually that the function logs what happened to itself. Just do
+    // `if (!nob_function()) return;`
+    if (!nob_mkdir_if_not_exists(BUILD_FOLDER)) return 1;
+
     cc();
-    cmd_append(&cmd, "-I./raylib-5.5_linux_amd64/include/");
-    cmd_append(&cmd, "-o", "visualizer", "visualizer.c");
+    cmd_append(&cmd, "-I./raylib-5.5_linux_amd64/include/", "-I.");
+    cmd_append(&cmd, "-o", BUILD_FOLDER"visualizer", SRC_FOLDER"visualizer.c");
     cmd_append(&cmd, "-L./raylib-5.5_linux_amd64/lib/");
     cmd_append(&cmd, "-lm", "-ldl", "-lpthread");
     cmd_append(&cmd, "-l:libraylib.a");
+
+    // nob_cc(&cmd);
+    // nob_cc_flags(&cmd);
+    // nob_cc_output(&cmd, BUILD_FOLDER "visualizer");
+    // nob_cc_inputs(&cmd, SRC_FOLDER "visualizer.c");
+
     if (!cmd_run(&cmd)) return 1;
-    // if (run) {
-    //     cmd_append(&cmd, "./main");
-    //     da_append_many(&cmd, argv, argc);
-    //     if (!cmd_run(&cmd)) return 1;
-    // }
 
     return 0;
 }

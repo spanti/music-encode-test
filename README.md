@@ -32,10 +32,47 @@
 └── song.mid           # 默认播放的 MIDI 乐谱文件
 ```
 
-## Quick Start
+### 一键下载依赖与默认音色库
 
-```console
+```bash
+# 下载 TinySoundFont 与 TinyMidiLoader 头文件
+curl -O [https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h](https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h)
+curl -O [https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tml.h](https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tml.h)
+
+# 下载轻量级通用 SoundFont 音色库 (约 5.7 MB)
+curl -L -o TimGM6mb.sf2 [https://raw.githubusercontent.com/musescore/MuseScore/master/share/sound/TimGM6mb.sf2](https://raw.githubusercontent.com/musescore/MuseScore/master/share/sound/TimGM6mb.sf2)
+```
+
+---
+
+## 编译与运行
+
+
+### non 
+可使用 c 单文件库 nob.h 提供的功能进行编译
+```bash
 $ cc -o nob nob.c
 $ ./nob
-$ ./visualizer TimGM6mb.sf2 "Setting Off.mid"
 ```
+
+### Linux (GCC)
+
+需预先安装 `raylib` 开发库：
+
+```bash
+gcc visualizer.c -o visualizer -O2 -L. -lraylib -lGL -lm -lpthread -ldl -lrt -lX11
+./visualizer ./resources/TimGM6mb.sf2 ./resources/LightningStrikes.mid
+```
+
+### Windows (MinGW-w64)
+
+```bash
+gcc visualizer.c -o visualizer.exe -L. -O2 -lraylib -lopengl32 -lgdi32 -lwinmm
+visualizer.exe ./resources/TimGM6mb.sf2 ./resources/LightningStrikes.mid
+```
+
+### macOS (Clang)
+
+```bash
+clang visualizer.c -o visualizer -O2 -L. -lraylib -framework OpenGL -framework Cocoa -framework IOKit -framework CoreVideo
+./visualizer ./resources/TimGM6mb
