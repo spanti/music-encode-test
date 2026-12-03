@@ -37,6 +37,29 @@ typedef enum {
     VIEW_RISING  = 1
 } ViewMode;
 
+typedef enum {
+    PLAY_LIST_LOOP   = 0,
+    PLAY_SINGLE_LOOP = 1,
+    PLAY_SHUFFLE     = 2
+} PlayMode;
+
+typedef struct {
+    char path[512];
+    char name[256];
+} PlaylistEntry;
+
+typedef enum {
+    BROWSE_DIR = 0,
+    BROWSE_MID = 1,
+    BROWSE_SF2 = 2
+} BrowseEntryKind;
+
+typedef struct {
+    char path[512];
+    char name[256];
+    BrowseEntryKind kind;
+} BrowseEntry;
+
 // 预解析的曲目音符（用于经典下落式 Synthesia 视图）
 typedef struct {
     double startMsec;
@@ -116,9 +139,29 @@ typedef struct {
     // 用户控制参数
     char currentSf2Name[256];
     char currentMidName[256];
+    char currentMidPath[512];
     float masterVolume;
     float playbackSpeed;
-    bool loopEnabled;
+    PlayMode playMode;
+
+    // 播放列表与文件/文件夹浏览器状态
+    PlaylistEntry* playlist;
+    int playlistCount;
+    int playlistCap;
+    int playlistIndex;
+    bool showPlaylistPanel;
+    float playlistScrollY;
+
+    bool showFileBrowser;
+    char browserDir[512];
+    bool browserRecursive;
+    float browserScrollY;
+    BrowseEntry* browserEntries;
+    int browserEntryCount;
+    int browserEntryCap;
+    int browserFolderMidiCount;
+    char availableDrives[26];
+    int availableDriveCount;
 
     // 交互状态
     int mouseLastKey;
@@ -801,10 +844,245 @@ static bool LoadMidiFile(AppContext* ctx, const char* path) {
     // 切歌时保留已设置的音色锁定与静音/独奏状态，并重新预解析音符与节拍
     ParseSongNotesAndBeats(ctx);
     CopySafeFileName(ctx->currentMidName, sizeof(ctx->currentMidName), path);
+    strncpy(ctx->currentMidPath, path, sizeof(ctx->currentMidPath) - 1);
+    ctx->currentMidPath[sizeof(ctx->currentMidPath) - 1] = '\0';
     SeekMidiTo(ctx, 0.0);
     ctx->isPaused = false;
     ctx->isSeeking = false;
     return true;
+}
+
+static bool IsMidiFilePath(const char* path) {
+    return IsFileExtension(path, ".mid") || IsFileExtension(path, ".midi");
+}
+
+static void CopySafePath(char* dst, size_t dstSize, const char* src) {
+    if (!dst || dstSize == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    strncpy(dst, src, dstSize - 1);
+    dst[dstSize - 1] = '\0';
+}
+
+static int CompareStrCaseInsensitive(const char* a, const char* b) {
+    while (*a && *b) {
+        int ca = tolower((unsigned char)*a);
+        int cb = tolower((unsigned char)*b);
+        if (ca != cb) return ca - cb;
+        a++;
+        b++;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
+static bool PathsEqual(const char* a, const char* b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        char ca = (*a == '\\') ? '/' : *a;
+        char cb = (*b == '\\') ? '/' : *b;
+#ifdef _WIN32
+        ca = (char)tolower((unsigned char)ca);
+        cb = (char)tolower((unsigned char)cb);
+#endif
+        if (ca != cb) return false;
+        a++;
+        b++;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+static void FreePlaylist(AppContext* ctx) {
+    free(ctx->playlist);
+    ctx->playlist = NULL;
+    ctx->playlistCount = 0;
+    ctx->playlistCap = 0;
+    ctx->playlistIndex = -1;
+}
+
+static void FreeBrowserEntries(AppContext* ctx) {
+    free(ctx->browserEntries);
+    ctx->browserEntries = NULL;
+    ctx->browserEntryCount = 0;
+    ctx->browserEntryCap = 0;
+}
+
+static int ComparePlaylistEntry(const void* pa, const void* pb) {
+    const PlaylistEntry* a = (const PlaylistEntry*)pa;
+    const PlaylistEntry* b = (const PlaylistEntry*)pb;
+    int cmp = CompareStrCaseInsensitive(a->name, b->name);
+    if (cmp != 0) return cmp;
+    return CompareStrCaseInsensitive(a->path, b->path);
+}
+
+static int CompareBrowseEntry(const void* pa, const void* pb) {
+    const BrowseEntry* a = (const BrowseEntry*)pa;
+    const BrowseEntry* b = (const BrowseEntry*)pb;
+    if (a->kind != b->kind) return (int)a->kind - (int)b->kind;
+    return CompareStrCaseInsensitive(a->name, b->name);
+}
+
+static int PlaylistFindPath(const AppContext* ctx, const char* path) {
+    for (int i = 0; i < ctx->playlistCount; i++) {
+        if (PathsEqual(ctx->playlist[i].path, path)) return i;
+    }
+    return -1;
+}
+
+static int PlaylistAppendEntry(AppContext* ctx, const char* path) {
+    int existing = PlaylistFindPath(ctx, path);
+    if (existing != -1) return existing;
+
+    if (ctx->playlistCount >= ctx->playlistCap) {
+        int newCap = (ctx->playlistCap == 0) ? 32 : ctx->playlistCap * 2;
+        PlaylistEntry* grown = (PlaylistEntry*)realloc(ctx->playlist, (size_t)newCap * sizeof(PlaylistEntry));
+        if (!grown) return -1;
+        ctx->playlist = grown;
+        ctx->playlistCap = newCap;
+    }
+
+    PlaylistEntry* e = &ctx->playlist[ctx->playlistCount];
+    CopySafePath(e->path, sizeof(e->path), path);
+    CopySafeFileName(e->name, sizeof(e->name), path);
+    return ctx->playlistCount++;
+}
+
+static void PlaylistEnsureVisible(AppContext* ctx, int idx) {
+    if (idx < 0 || idx >= ctx->playlistCount) return;
+    const float rowH = 26.0f;
+    const float viewH = 380.0f;
+    float topY = idx * rowH;
+    float botY = topY + rowH;
+    if (topY < ctx->playlistScrollY) ctx->playlistScrollY = topY;
+    if (botY > ctx->playlistScrollY + viewH) ctx->playlistScrollY = botY - viewH;
+}
+
+static bool PlaylistPlayIndex(AppContext* ctx, int idx) {
+    if (idx < 0 || idx >= ctx->playlistCount) return false;
+    if (!LoadMidiFile(ctx, ctx->playlist[idx].path)) return false;
+    ctx->playlistIndex = idx;
+    PlaylistEnsureVisible(ctx, idx);
+    return true;
+}
+
+static bool PlaylistAddFile(AppContext* ctx, const char* path, bool playNow) {
+    if (!path || !FileExists(path)) return false;
+    int idx = PlaylistAppendEntry(ctx, path);
+    if (idx < 0) return false;
+    if (playNow) return PlaylistPlayIndex(ctx, idx);
+    return true;
+}
+
+static bool PlaylistLoadFolder(AppContext* ctx, const char* dirPath, bool recursive) {
+    if (!dirPath || !DirectoryExists(dirPath)) return false;
+
+    FilePathList files = LoadDirectoryFilesEx(dirPath, NULL, recursive);
+    PlaylistEntry* tmp = NULL;
+    int count = 0, cap = 0;
+
+    for (unsigned int i = 0; i < files.count; i++) {
+        const char* p = files.paths[i];
+        if (!IsPathFile(p) || !IsMidiFilePath(p)) continue;
+
+        bool dup = false;
+        for (int j = 0; j < count; j++) {
+            if (PathsEqual(tmp[j].path, p)) { dup = true; break; }
+        }
+        if (dup) continue;
+
+        if (count >= cap) {
+            int newCap = (cap == 0) ? 32 : cap * 2;
+            PlaylistEntry* grown = (PlaylistEntry*)realloc(tmp, (size_t)newCap * sizeof(PlaylistEntry));
+            if (!grown) break;
+            tmp = grown;
+            cap = newCap;
+        }
+        CopySafePath(tmp[count].path, sizeof(tmp[count].path), p);
+        CopySafeFileName(tmp[count].name, sizeof(tmp[count].name), p);
+        count++;
+    }
+    UnloadDirectoryFiles(files);
+
+    if (count == 0) {
+        free(tmp);
+        return false;
+    }
+
+    qsort(tmp, (size_t)count, sizeof(PlaylistEntry), ComparePlaylistEntry);
+    free(ctx->playlist);
+    ctx->playlist = tmp;
+    ctx->playlistCount = count;
+    ctx->playlistCap = cap;
+    ctx->playlistIndex = -1;
+    ctx->playlistScrollY = 0.0f;
+
+    for (int i = 0; i < count; i++) {
+        if (PlaylistPlayIndex(ctx, i)) return true;
+    }
+    return false;
+}
+
+static void PlaylistClear(AppContext* ctx) {
+    ctx->playlistCount = 0;
+    ctx->playlistIndex = -1;
+    ctx->playlistScrollY = 0.0f;
+}
+
+static void PlaylistRemoveAt(AppContext* ctx, int idx) {
+    if (idx < 0 || idx >= ctx->playlistCount) return;
+    bool removingCurrent = (idx == ctx->playlistIndex);
+    for (int i = idx; i < ctx->playlistCount - 1; i++) {
+        ctx->playlist[i] = ctx->playlist[i + 1];
+    }
+    ctx->playlistCount--;
+
+    if (ctx->playlistCount == 0) {
+        ctx->playlistIndex = -1;
+        ctx->playlistScrollY = 0.0f;
+        return;
+    }
+    if (removingCurrent) {
+        int nextIdx = (idx < ctx->playlistCount) ? idx : 0;
+        PlaylistPlayIndex(ctx, nextIdx);
+    } else if (idx < ctx->playlistIndex) {
+        ctx->playlistIndex--;
+    }
+}
+
+static void PlaylistStepTrack(AppContext* ctx, int delta, bool isAutoEnd) {
+    if (ctx->playlistCount <= 0) {
+        if (isAutoEnd) SeekMidiTo(ctx, 0.0);
+        return;
+    }
+    if (isAutoEnd && ctx->playMode == PLAY_SINGLE_LOOP) {
+        SeekMidiTo(ctx, 0.0);
+        return;
+    }
+    if (ctx->playlistCount == 1) {
+        if (PlaylistPlayIndex(ctx, 0)) return;
+        SeekMidiTo(ctx, 0.0);
+        return;
+    }
+
+    int cur = ctx->playlistIndex;
+    if (cur < 0 || cur >= ctx->playlistCount) cur = 0;
+
+    int nextIdx = cur;
+    if (ctx->playMode == PLAY_SHUFFLE && delta > 0) {
+        int r = GetRandomValue(0, ctx->playlistCount - 2);
+        nextIdx = (r >= cur) ? (r + 1) : r;
+    } else {
+        nextIdx = (cur + delta + ctx->playlistCount) % ctx->playlistCount;
+    }
+
+    if (!PlaylistPlayIndex(ctx, nextIdx)) {
+        SeekMidiTo(ctx, 0.0);
+    }
+}
+
+static void CyclePlayMode(AppContext* ctx) {
+    ctx->playMode = (PlayMode)(((int)ctx->playMode + 1) % 3);
 }
 
 // ============================================================================
@@ -918,11 +1196,12 @@ static void CalculateKeyboardLayout(KeyboardLayout* layout) {
     }
 }
 
-static bool InitAppContext(AppContext* ctx, const char* sf2Path, const char* midPath) {
+static bool InitAppContext(AppContext* ctx, const char* sf2Path, int midiArgCount, char** midiArgs) {
     memset(ctx, 0, sizeof(AppContext));
     ctx->masterVolume = 1.0f;
     ctx->playbackSpeed = 1.0f;
-    ctx->loopEnabled = true;
+    ctx->playMode = PLAY_LIST_LOOP;
+    ctx->playlistIndex = -1;
     ctx->mouseLastKey = -1;
     ctx->mousePlayPresetIdx = -1;
     ctx->totalMsec = 1.0;
@@ -937,15 +1216,35 @@ static bool InitAppContext(AppContext* ctx, const char* sf2Path, const char* mid
         TraceLog(LOG_ERROR, "Failed to load SoundFont: %s", sf2Path);
         return false;
     }
-    if (!LoadMidiFile(ctx, midPath)) {
-        TraceLog(LOG_ERROR, "Failed to load MIDI: %s", midPath);
-        tsf_close(ctx->soundFont);
-        return false;
+
+    if (midiArgCount <= 0) {
+        if (!PlaylistAddFile(ctx, "LightningStrikes.mid", true)) {
+            TraceLog(LOG_ERROR, "Failed to load MIDI: LightningStrikes.mid");
+            tsf_close(ctx->soundFont);
+            return false;
+        }
+    } else {
+        for (int i = 0; i < midiArgCount; i++) {
+            const char* arg = midiArgs[i];
+            if (DirectoryExists(arg)) {
+                PlaylistLoadFolder(ctx, arg, false);
+            } else if (IsMidiFilePath(arg)) {
+                PlaylistAddFile(ctx, arg, (ctx->midiRoot == NULL));
+            }
+        }
+        if (!ctx->midiRoot) {
+            TraceLog(LOG_ERROR, "Failed to load any MIDI from command line arguments");
+            FreePlaylist(ctx);
+            tsf_close(ctx->soundFont);
+            return false;
+        }
     }
     return true;
 }
 
 static void CleanupAppContext(AppContext* ctx) {
+    FreeBrowserEntries(ctx);
+    FreePlaylist(ctx);
     FreeSongNotesAndBeats(ctx);
     if (ctx->midiRoot) tml_free(ctx->midiRoot);
     if (ctx->soundFont) tsf_close(ctx->soundFont);
@@ -961,8 +1260,10 @@ static void HandleFileDrop(AppContext* ctx) {
     FilePathList dropped = LoadDroppedFiles();
     for (unsigned int i = 0; i < dropped.count; i++) {
         const char* file = dropped.paths[i];
-        if (IsFileExtension(file, ".mid") || IsFileExtension(file, ".midi")) {
-            LoadMidiFile(ctx, file);
+        if (DirectoryExists(file)) {
+            PlaylistLoadFolder(ctx, file, ctx->browserRecursive);
+        } else if (IsMidiFilePath(file)) {
+            PlaylistAddFile(ctx, file, true);
         } else if (IsFileExtension(file, ".sf2")) {
             LoadSoundFontFile(ctx, file);
         }
@@ -971,19 +1272,287 @@ static void HandleFileDrop(AppContext* ctx) {
 }
 
 static Rectangle GetHudModeButtonRect(void) {
-    return (Rectangle){ 352.0f, 7.0f, 114.0f, 22.0f };
+    return (Rectangle){ 346.0f, 7.0f, 94.0f, 22.0f };
 }
 
 static Rectangle GetHudTimbreButtonRect(void) {
-    return (Rectangle){ 472.0f, 7.0f, 134.0f, 22.0f };
+    return (Rectangle){ 445.0f, 7.0f, 108.0f, 22.0f };
+}
+
+static Rectangle GetHudPlaylistButtonRect(void) {
+    return (Rectangle){ 558.0f, 7.0f, 108.0f, 22.0f };
+}
+
+static Rectangle GetHudOpenButtonRect(void) {
+    return (Rectangle){ 671.0f, 7.0f, 72.0f, 22.0f };
+}
+
+static Rectangle GetHudPlayModeButtonRect(void) {
+    return (Rectangle){ 748.0f, 7.0f, 94.0f, 22.0f };
 }
 
 static Rectangle GetHudChannelSwatchRect(int ch) {
     return (Rectangle){ 18.0f + ch * 19.5f, 49.0f, 16.0f, 11.0f };
 }
 
+static Rectangle GetPlaylistPanelRect(void) {
+    return (Rectangle){ 16.0f, HUD_HEIGHT + 10.0f, 356.0f, 474.0f };
+}
+
 static Rectangle GetTimbrePanelRect(void) {
     return (Rectangle){ 536.0f, HUD_HEIGHT + 10.0f, 728.0f, 474.0f };
+}
+
+static Rectangle GetFileBrowserRect(void) {
+    return (Rectangle){ 240.0f, HUD_HEIGHT + 14.0f, 800.0f, 466.0f };
+}
+
+static void RefreshBrowserDirectory(AppContext* ctx) {
+    FreeBrowserEntries(ctx);
+    ctx->browserFolderMidiCount = 0;
+    ctx->browserScrollY = 0.0f;
+
+    if (!ctx->browserDir[0] || !DirectoryExists(ctx->browserDir)) return;
+
+    FilePathList files = LoadDirectoryFiles(ctx->browserDir);
+    for (unsigned int i = 0; i < files.count; i++) {
+        const char* p = files.paths[i];
+        const char* fname = GetFileName(p);
+        if (!fname || !fname[0] || strcmp(fname, ".") == 0 || strcmp(fname, "..") == 0) continue;
+
+        BrowseEntryKind kind;
+        if (!IsPathFile(p) && DirectoryExists(p)) {
+            kind = BROWSE_DIR;
+        } else if (IsPathFile(p) && IsMidiFilePath(p)) {
+            kind = BROWSE_MID;
+            ctx->browserFolderMidiCount++;
+        } else if (IsPathFile(p) && IsFileExtension(p, ".sf2")) {
+            kind = BROWSE_SF2;
+        } else {
+            continue;
+        }
+
+        if (ctx->browserEntryCount >= ctx->browserEntryCap) {
+            int newCap = (ctx->browserEntryCap == 0) ? 64 : ctx->browserEntryCap * 2;
+            BrowseEntry* grown = (BrowseEntry*)realloc(ctx->browserEntries, (size_t)newCap * sizeof(BrowseEntry));
+            if (!grown) break;
+            ctx->browserEntries = grown;
+            ctx->browserEntryCap = newCap;
+        }
+
+        BrowseEntry* be = &ctx->browserEntries[ctx->browserEntryCount++];
+        CopySafePath(be->path, sizeof(be->path), p);
+        CopySafeFileName(be->name, sizeof(be->name), p);
+        be->kind = kind;
+    }
+    UnloadDirectoryFiles(files);
+
+    if (ctx->browserEntryCount > 1) {
+        qsort(ctx->browserEntries, (size_t)ctx->browserEntryCount, sizeof(BrowseEntry), CompareBrowseEntry);
+    }
+}
+
+static void OpenFileBrowser(AppContext* ctx) {
+#ifdef _WIN32
+    ctx->availableDriveCount = 0;
+    for (char d = 'A'; d <= 'Z'; d++) {
+        if (DirectoryExists(TextFormat("%c:/", d))) {
+            ctx->availableDrives[ctx->availableDriveCount++] = d;
+        }
+    }
+#endif
+
+    if (!ctx->browserDir[0] || !DirectoryExists(ctx->browserDir)) {
+        char candidate[512] = {0};
+        if (ctx->currentMidPath[0]) {
+            CopySafePath(candidate, sizeof(candidate), GetDirectoryPath(ctx->currentMidPath));
+        }
+        if (candidate[0] && DirectoryExists(candidate)) {
+            CopySafePath(ctx->browserDir, sizeof(ctx->browserDir), candidate);
+        } else if (DirectoryExists("resources")) {
+            CopySafePath(ctx->browserDir, sizeof(ctx->browserDir), "resources");
+        } else {
+            CopySafePath(ctx->browserDir, sizeof(ctx->browserDir), GetWorkingDirectory());
+        }
+    }
+
+    RefreshBrowserDirectory(ctx);
+    ctx->showFileBrowser = true;
+    ctx->searchFocused = false;
+}
+
+static void UpdateFileBrowser(AppContext* ctx, bool* outConsumedInput) {
+    *outConsumedInput = false;
+    if (!ctx->showFileBrowser) return;
+
+    *outConsumedInput = true;
+    if (IsKeyPressed(KEY_ESCAPE)) {
+        ctx->showFileBrowser = false;
+        return;
+    }
+
+    Rectangle modal = GetFileBrowserRect();
+    Vector2 mouse = GetMousePosition();
+
+    Rectangle btnClose = { modal.x + modal.width - 38.0f, modal.y + 9.0f, 26.0f, 24.0f };
+    float barY = modal.y + 42.0f;
+    Rectangle btnUp = { modal.x + 12.0f, barY, 44.0f, 24.0f };
+
+    float driveStartX = btnUp.x + btnUp.width + 6.0f;
+    float driveEndX = driveStartX;
+#ifdef _WIN32
+    driveEndX += ctx->availableDriveCount * 30.0f;
+#endif
+
+    float actionY = barY + 30.0f;
+    Rectangle btnSubdirs = { modal.x + 12.0f, actionY, 134.0f, 24.0f };
+    Rectangle btnImportFolder = { btnSubdirs.x + btnSubdirs.width + 8.0f, actionY, 182.0f, 24.0f };
+    Rectangle listRect = { modal.x + 12.0f, actionY + 32.0f, modal.width - 24.0f,
+                           modal.y + modal.height - (actionY + 32.0f) - 26.0f };
+
+    const float rowH = 26.0f;
+    if (CheckCollisionPointRec(mouse, listRect)) {
+        float wheel = GetMouseWheelMove();
+        if (wheel != 0.0f) ctx->browserScrollY -= wheel * 78.0f;
+    }
+    float maxScroll = fmaxf(0.0f, ctx->browserEntryCount * rowH - listRect.height);
+    if (ctx->browserScrollY < 0.0f) ctx->browserScrollY = 0.0f;
+    if (ctx->browserScrollY > maxScroll) ctx->browserScrollY = maxScroll;
+
+    if (!IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) return;
+
+    if (!CheckCollisionPointRec(mouse, modal) || CheckCollisionPointRec(mouse, btnClose)) {
+        ctx->showFileBrowser = false;
+        return;
+    }
+
+    if (CheckCollisionPointRec(mouse, btnUp)) {
+        char prev[512];
+        CopySafePath(prev, sizeof(prev), GetPrevDirectoryPath(ctx->browserDir));
+        if (prev[0] && DirectoryExists(prev) && !PathsEqual(prev, ctx->browserDir)) {
+            CopySafePath(ctx->browserDir, sizeof(ctx->browserDir), prev);
+            RefreshBrowserDirectory(ctx);
+        }
+        return;
+    }
+
+#ifdef _WIN32
+    for (int i = 0; i < ctx->availableDriveCount; i++) {
+        Rectangle dBtn = { driveStartX + i * 30.0f, barY, 26.0f, 24.0f };
+        if (CheckCollisionPointRec(mouse, dBtn)) {
+            snprintf(ctx->browserDir, sizeof(ctx->browserDir), "%c:/", ctx->availableDrives[i]);
+            RefreshBrowserDirectory(ctx);
+            return;
+        }
+    }
+#else
+    (void)driveEndX;
+#endif
+
+    if (CheckCollisionPointRec(mouse, btnSubdirs)) {
+        ctx->browserRecursive = !ctx->browserRecursive;
+        return;
+    }
+
+    if (CheckCollisionPointRec(mouse, btnImportFolder)) {
+        if (PlaylistLoadFolder(ctx, ctx->browserDir, ctx->browserRecursive)) {
+            ctx->showFileBrowser = false;
+            ctx->showPlaylistPanel = true;
+        }
+        return;
+    }
+
+    if (CheckCollisionPointRec(mouse, listRect)) {
+        float relY = mouse.y - listRect.y + ctx->browserScrollY;
+        int idx = (int)(relY / rowH);
+        if (idx >= 0 && idx < ctx->browserEntryCount) {
+            BrowseEntry entry = ctx->browserEntries[idx];
+            if (entry.kind == BROWSE_DIR) {
+                CopySafePath(ctx->browserDir, sizeof(ctx->browserDir), entry.path);
+                RefreshBrowserDirectory(ctx);
+            } else if (entry.kind == BROWSE_MID) {
+                if (PlaylistAddFile(ctx, entry.path, true)) {
+                    ctx->showFileBrowser = false;
+                }
+            } else if (entry.kind == BROWSE_SF2) {
+                if (LoadSoundFontFile(ctx, entry.path)) {
+                    ctx->showFileBrowser = false;
+                }
+            }
+        }
+    }
+}
+
+static void UpdatePlaylistPanel(AppContext* ctx, bool* outMouseInPlaylist) {
+    *outMouseInPlaylist = false;
+    if (!ctx->showPlaylistPanel) return;
+
+    Rectangle panel = GetPlaylistPanelRect();
+    Vector2 mouse = GetMousePosition();
+    bool inPanel = CheckCollisionPointRec(mouse, panel);
+    *outMouseInPlaylist = inPanel;
+
+    Rectangle btnOpen  = { panel.x + panel.width - 102.0f, panel.y + 9.0f, 60.0f, 24.0f };
+    Rectangle btnClose = { panel.x + panel.width - 36.0f,  panel.y + 9.0f, 24.0f, 24.0f };
+
+    float ctrlY = panel.y + 42.0f;
+    Rectangle btnPrev  = { panel.x + 12.0f, ctrlY, 32.0f, 24.0f };
+    Rectangle btnNext  = { panel.x + 48.0f, ctrlY, 32.0f, 24.0f };
+    Rectangle btnMode  = { panel.x + 86.0f, ctrlY, 174.0f, 24.0f };
+    Rectangle btnClear = { panel.x + panel.width - 82.0f, ctrlY, 70.0f, 24.0f };
+
+    Rectangle listRect = { panel.x + 12.0f, ctrlY + 32.0f, panel.width - 24.0f,
+                           panel.y + panel.height - (ctrlY + 32.0f) - 24.0f };
+
+    const float rowH = 26.0f;
+    if (CheckCollisionPointRec(mouse, listRect)) {
+        float wheel = GetMouseWheelMove();
+        if (wheel != 0.0f) ctx->playlistScrollY -= wheel * 78.0f;
+    }
+    float maxScroll = fmaxf(0.0f, ctx->playlistCount * rowH - listRect.height);
+    if (ctx->playlistScrollY < 0.0f) ctx->playlistScrollY = 0.0f;
+    if (ctx->playlistScrollY > maxScroll) ctx->playlistScrollY = maxScroll;
+
+    if (!inPanel || !IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) return;
+
+    if (CheckCollisionPointRec(mouse, btnClose)) {
+        ctx->showPlaylistPanel = false;
+        return;
+    }
+    if (CheckCollisionPointRec(mouse, btnOpen)) {
+        OpenFileBrowser(ctx);
+        return;
+    }
+    if (CheckCollisionPointRec(mouse, btnPrev)) {
+        PlaylistStepTrack(ctx, -1, false);
+        return;
+    }
+    if (CheckCollisionPointRec(mouse, btnNext)) {
+        PlaylistStepTrack(ctx, 1, false);
+        return;
+    }
+    if (CheckCollisionPointRec(mouse, btnMode)) {
+        CyclePlayMode(ctx);
+        return;
+    }
+    if (CheckCollisionPointRec(mouse, btnClear)) {
+        PlaylistClear(ctx);
+        return;
+    }
+
+    if (CheckCollisionPointRec(mouse, listRect)) {
+        float relY = mouse.y - listRect.y + ctx->playlistScrollY;
+        int idx = (int)(relY / rowH);
+        if (idx >= 0 && idx < ctx->playlistCount) {
+            float rowTop = listRect.y + idx * rowH - ctx->playlistScrollY;
+            Rectangle btnDel = { listRect.x + listRect.width - 32.0f, rowTop + 3.0f, 22.0f, rowH - 6.0f };
+            if (CheckCollisionPointRec(mouse, btnDel)) {
+                PlaylistRemoveAt(ctx, idx);
+            } else {
+                PlaylistPlayIndex(ctx, idx);
+            }
+        }
+    }
 }
 
 static void ToggleViewMode(AppContext* ctx) {
@@ -1206,22 +1775,44 @@ static void UpdateTimbrePanel(AppContext* ctx, bool* outMouseInPanel, bool* outE
 
 static void UpdateInputAndControls(AppContext* ctx, Rectangle seekBarRect, Rectangle seekHitBox, bool* outIsHoverSeek) {
     if (!ctx->isPaused && ctx->currentMsec >= ctx->totalMsec) {
-        SeekMidiTo(ctx, 0.0);
-        if (!ctx->loopEnabled) ctx->isPaused = true;
+        PlaylistStepTrack(ctx, 1, true);
     }
 
-    bool mouseInPanel = false;
+    bool browserConsumed = false;
+    UpdateFileBrowser(ctx, &browserConsumed);
+    if (browserConsumed) {
+        ctx->hoveredHudChannel = -1;
+        *outIsHoverSeek = false;
+        return;
+    }
+
+    bool mouseInPlaylist = false;
+    bool mouseInTimbre = false;
     bool escConsumed = false;
-    UpdateTimbrePanel(ctx, &mouseInPanel, &escConsumed);
+    UpdatePlaylistPanel(ctx, &mouseInPlaylist);
+    UpdateTimbrePanel(ctx, &mouseInTimbre, &escConsumed);
+    bool mouseInOverlay = mouseInPlaylist || mouseInTimbre;
 
     if (!ctx->searchFocused) {
         if (IsKeyPressed(KEY_TAB) || IsKeyPressed(KEY_I)) {
             ctx->showTimbrePanel = !ctx->showTimbrePanel;
             if (!ctx->showTimbrePanel) ctx->searchFocused = false;
         }
-        if (!escConsumed && IsKeyPressed(KEY_ESCAPE) && ctx->showTimbrePanel) {
-            ctx->showTimbrePanel = false;
-            ctx->searchFocused = false;
+        if (IsKeyPressed(KEY_P)) {
+            ctx->showPlaylistPanel = !ctx->showPlaylistPanel;
+        }
+        if (IsKeyPressed(KEY_O)) {
+            OpenFileBrowser(ctx);
+            *outIsHoverSeek = false;
+            return;
+        }
+        if (!escConsumed && IsKeyPressed(KEY_ESCAPE)) {
+            if (ctx->showTimbrePanel) {
+                ctx->showTimbrePanel = false;
+                ctx->searchFocused = false;
+            } else if (ctx->showPlaylistPanel) {
+                ctx->showPlaylistPanel = false;
+            }
         }
         if (IsKeyPressed(KEY_M)) ToggleViewMode(ctx);
         if (IsKeyPressed(KEY_MINUS) || IsKeyPressed(KEY_KP_SUBTRACT)) {
@@ -1234,7 +1825,9 @@ static void UpdateInputAndControls(AppContext* ctx, Rectangle seekBarRect, Recta
         if (IsKeyPressed(KEY_SPACE)) ctx->isPaused = !ctx->isPaused;
         if (IsKeyPressed(KEY_LEFT))  SeekMidiTo(ctx, ctx->currentMsec - 5000.0);
         if (IsKeyPressed(KEY_RIGHT)) SeekMidiTo(ctx, ctx->currentMsec + 5000.0);
-        if (IsKeyPressed(KEY_L))     ctx->loopEnabled = !ctx->loopEnabled;
+        if (IsKeyPressed(KEY_L))     CyclePlayMode(ctx);
+        if (IsKeyPressed(KEY_LEFT_BRACKET))  PlaylistStepTrack(ctx, -1, false);
+        if (IsKeyPressed(KEY_RIGHT_BRACKET)) PlaylistStepTrack(ctx, 1, false);
         if (IsKeyPressed(KEY_ONE))   ctx->playbackSpeed = 0.5f;
         if (IsKeyPressed(KEY_TWO))   ctx->playbackSpeed = 1.0f;
         if (IsKeyPressed(KEY_THREE)) ctx->playbackSpeed = 1.5f;
@@ -1251,7 +1844,7 @@ static void UpdateInputAndControls(AppContext* ctx, Rectangle seekBarRect, Recta
 
     Vector2 mousePos = GetMousePosition();
     ctx->hoveredHudChannel = -1;
-    if (!mouseInPanel) {
+    if (!mouseInOverlay) {
         for (int ch = 0; ch < MAX_CHANNELS; ch++) {
             if (CheckCollisionPointRec(mousePos, GetHudChannelSwatchRect(ch))) {
                 ctx->hoveredHudChannel = ch;
@@ -1260,7 +1853,7 @@ static void UpdateInputAndControls(AppContext* ctx, Rectangle seekBarRect, Recta
         }
     }
 
-    if (!mouseInPanel && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
+    if (!mouseInOverlay && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
         if (CheckCollisionPointRec(mousePos, GetHudModeButtonRect())) {
             ToggleViewMode(ctx);
             *outIsHoverSeek = false;
@@ -1269,6 +1862,21 @@ static void UpdateInputAndControls(AppContext* ctx, Rectangle seekBarRect, Recta
         if (CheckCollisionPointRec(mousePos, GetHudTimbreButtonRect())) {
             ctx->showTimbrePanel = !ctx->showTimbrePanel;
             if (!ctx->showTimbrePanel) ctx->searchFocused = false;
+            *outIsHoverSeek = false;
+            return;
+        }
+        if (CheckCollisionPointRec(mousePos, GetHudPlaylistButtonRect())) {
+            ctx->showPlaylistPanel = !ctx->showPlaylistPanel;
+            *outIsHoverSeek = false;
+            return;
+        }
+        if (CheckCollisionPointRec(mousePos, GetHudOpenButtonRect())) {
+            OpenFileBrowser(ctx);
+            *outIsHoverSeek = false;
+            return;
+        }
+        if (CheckCollisionPointRec(mousePos, GetHudPlayModeButtonRect())) {
+            CyclePlayMode(ctx);
             *outIsHoverSeek = false;
             return;
         }
@@ -1281,7 +1889,7 @@ static void UpdateInputAndControls(AppContext* ctx, Rectangle seekBarRect, Recta
         }
     }
 
-    bool isHoverSeek = !mouseInPanel && CheckCollisionPointRec(mousePos, seekHitBox);
+    bool isHoverSeek = !mouseInOverlay && CheckCollisionPointRec(mousePos, seekHitBox);
     *outIsHoverSeek = isHoverSeek;
 
     if (isHoverSeek && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
@@ -1298,7 +1906,7 @@ static void UpdateInputAndControls(AppContext* ctx, Rectangle seekBarRect, Recta
 
     float kbY = ctx->layout.keyboardY;
     int hoveredKey = -1;
-    if (!mouseInPanel && mousePos.y >= kbY && mousePos.y <= SCREEN_HEIGHT) {
+    if (!mouseInOverlay && mousePos.y >= kbY && mousePos.y <= SCREEN_HEIGHT) {
         for (int k = 21; k <= 108; k++) {
             if (IsBlackKey(k) && CheckCollisionPointRec(mousePos, (Rectangle){ ctx->layout.keyX[k], kbY, ctx->layout.keyW[k], KEYBOARD_HEIGHT * 0.62f })) {
                 hoveredKey = k;
@@ -1804,41 +2412,52 @@ static void DrawHudAndSeekBar(AppContext* ctx, Rectangle seekBarRect, bool isHov
     }
 
     // 2. 中间控制按钮、状态与时间
-    Rectangle modeBtn = GetHudModeButtonRect();
-    const char* modeLabel = (ctx->viewMode == VIEW_FALLING) ? "FALLING [M]" : "RISING [M]";
-    DrawHudButton(modeBtn, modeLabel, ctx->viewMode == VIEW_FALLING, (Color){ 0, 210, 255, 255 }, mouse);
+    const char* modeLabel = (ctx->viewMode == VIEW_FALLING) ? "FALL [M]" : "RISE [M]";
+    DrawHudButton(GetHudModeButtonRect(), modeLabel, ctx->viewMode == VIEW_FALLING, (Color){ 0, 210, 255, 255 }, mouse);
 
     int lockedCount = 0;
     for (int ch = 0; ch < MAX_CHANNELS; ch++) {
         if (ctx->channels[ch].locked) lockedCount++;
     }
     const char* timbreLabel = ctx->globalLockEnabled
-                                  ? "TIMBRE:ALL [I]"
-                                  : (lockedCount > 0 ? TextFormat("TIMBRE:%d [I]", lockedCount) : "TIMBRE [I]");
+                                  ? "TIMBRE:ALL"
+                                  : (lockedCount > 0 ? TextFormat("TIMBRE:%d", lockedCount) : "TIMBRE [I]");
     DrawHudButton(GetHudTimbreButtonRect(), timbreLabel, ctx->showTimbrePanel || ctx->globalLockEnabled || lockedCount > 0,
                   (Color){ 255, 195, 65, 255 }, mouse);
 
-    const char* paramText = (ctx->viewMode == VIEW_FALLING)
-                                ? TextFormat("SPD:%.1fx | VOL:%d%% | WIN:%.1fs [-/=]",
-                                             ctx->playbackSpeed, (int)(ctx->masterVolume * 100), (float)(ctx->lookaheadMsec / 1000.0))
-                                : TextFormat("SPD:%.1fx [1/2/3] | VOL:%d%% | LOOP:%s",
-                                             ctx->playbackSpeed, (int)(ctx->masterVolume * 100), ctx->loopEnabled ? "ON" : "OFF");
-    DrawText(paramText, 614, 11, 13, (Color){ 180, 200, 220, 255 });
+    const char* listLabel = (ctx->playlistCount > 0) ? TextFormat("LIST (%d) [P]", ctx->playlistCount) : "LIST [P]";
+    DrawHudButton(GetHudPlaylistButtonRect(), listLabel, ctx->showPlaylistPanel, (Color){ 120, 235, 175, 255 }, mouse);
+    DrawHudButton(GetHudOpenButtonRect(), "OPEN [O]", ctx->showFileBrowser, (Color){ 165, 185, 255, 255 }, mouse);
+
+    const char* playModeHudText = "LIST [L]";
+    Color playModeAccent = (Color){ 110, 225, 255, 255 };
+    if (ctx->playMode == PLAY_SINGLE_LOOP) {
+        playModeHudText = "1-LOOP [L]";
+        playModeAccent = (Color){ 255, 195, 75, 255 };
+    } else if (ctx->playMode == PLAY_SHUFFLE) {
+        playModeHudText = "SHUF [L]";
+        playModeAccent = (Color){ 235, 130, 255, 255 };
+    }
+    DrawHudButton(GetHudPlayModeButtonRect(), playModeHudText, true, playModeAccent, mouse);
 
     const char* timeStatusText = TextFormat("%s  %s / %s",
                                             ctx->isPaused ? "[PAUSED]" : "[PLAYING]",
                                             FormatTime(ctx->currentMsec), FormatTime(ctx->totalMsec));
-    DrawText(timeStatusText, 352, 38, 17, ctx->isPaused ? YELLOW : RAYWHITE);
+    DrawText(timeStatusText, 346, 38, 17, ctx->isPaused ? YELLOW : RAYWHITE);
 
     if (ctx->hoveredHudChannel != -1) {
         int hch = ctx->hoveredHudChannel;
         const char* hname = GetPresetNameSafe(ctx, GetChannelDisplayPresetIdx(ctx, hch));
-        BeginScissorMode(590, 35, 250, 24);
-        DrawText(TextFormat("CH%02d: %s", hch + 1, hname), 592, 39, 13, GetChannelColor(hch));
+        BeginScissorMode(562, 35, 280, 24);
+        DrawText(TextFormat("CH%02d: %s", hch + 1, hname), 564, 39, 13, GetChannelColor(hch));
         EndScissorMode();
     } else {
-        DrawText(TextFormat("LOOP:%s [L]  |  1/2/3:SPD  |  TAB:MIXER", ctx->loopEnabled ? "ON" : "OFF"),
-                 592, 40, 12, (Color){ 135, 150, 175, 255 });
+        const char* infoLine = (ctx->viewMode == VIEW_FALLING)
+                                   ? TextFormat("SPD:%.1fx | VOL:%d%% | WIN:%.1fs [-/=] | [/]",
+                                                ctx->playbackSpeed, (int)(ctx->masterVolume * 100), (float)(ctx->lookaheadMsec / 1000.0))
+                                   : TextFormat("SPD:%.1fx [1/2/3] | VOL:%d%% | [/] Track",
+                                                ctx->playbackSpeed, (int)(ctx->masterVolume * 100));
+        DrawText(infoLine, 564, 40, 12, (Color){ 145, 165, 190, 255 });
     }
 
     // 3. 右侧：实时频谱示波器 + 复音计数
@@ -2055,16 +2674,239 @@ static void DrawTimbrePanel(const AppContext* ctx) {
              (int)rightX, (int)(panel.y + panel.height - 20.0f), 11, (Color){ 130, 145, 170, 255 });
 }
 
+static void DrawPlaylistPanel(const AppContext* ctx) {
+    if (!ctx->showPlaylistPanel) return;
+
+    Rectangle panel = GetPlaylistPanelRect();
+    Vector2 mouse = GetMousePosition();
+
+    DrawRectangleRounded((Rectangle){ panel.x + 4, panel.y + 4, panel.width, panel.height }, 0.04f, 8, Fade(BLACK, 0.55f));
+    DrawRectangleRounded(panel, 0.04f, 8, (Color){ 13, 17, 27, 236 });
+    DrawRectangleRoundedLinesEx(panel, 0.04f, 8, 1.5f, (Color){ 105, 225, 175, 180 });
+
+    DrawText(TextFormat("PLAYLIST (%d)", ctx->playlistCount), (int)panel.x + 14, (int)panel.y + 13, 15, (Color){ 135, 245, 190, 255 });
+    Rectangle btnOpen  = { panel.x + panel.width - 102.0f, panel.y + 9.0f, 60.0f, 24.0f };
+    Rectangle btnClose = { panel.x + panel.width - 36.0f,  panel.y + 9.0f, 24.0f, 24.0f };
+    DrawHudButton(btnOpen, "OPEN", false, (Color){ 165, 185, 255, 255 }, mouse);
+    DrawHudButton(btnClose, "X", false, (Color){ 255, 90, 90, 255 }, mouse);
+    DrawLine((int)panel.x + 10, (int)panel.y + 37, (int)(panel.x + panel.width - 10), (int)panel.y + 37, Fade(WHITE, 0.12f));
+
+    float ctrlY = panel.y + 42.0f;
+    Rectangle btnPrev  = { panel.x + 12.0f, ctrlY, 32.0f, 24.0f };
+    Rectangle btnNext  = { panel.x + 48.0f, ctrlY, 32.0f, 24.0f };
+    Rectangle btnMode  = { panel.x + 86.0f, ctrlY, 174.0f, 24.0f };
+    Rectangle btnClear = { panel.x + panel.width - 82.0f, ctrlY, 70.0f, 24.0f };
+
+    DrawHudButton(btnPrev, "<", false, (Color){ 0, 210, 255, 255 }, mouse);
+    DrawHudButton(btnNext, ">", false, (Color){ 0, 210, 255, 255 }, mouse);
+
+    const char* modeText = "MODE: LIST LOOP";
+    Color modeCol = (Color){ 110, 225, 255, 255 };
+    if (ctx->playMode == PLAY_SINGLE_LOOP) {
+        modeText = "MODE: SINGLE LOOP";
+        modeCol = (Color){ 255, 195, 75, 255 };
+    } else if (ctx->playMode == PLAY_SHUFFLE) {
+        modeText = "MODE: SHUFFLE";
+        modeCol = (Color){ 235, 130, 255, 255 };
+    }
+    DrawHudButton(btnMode, modeText, true, modeCol, mouse);
+    DrawHudButton(btnClear, "CLEAR", false, (Color){ 255, 120, 90, 255 }, mouse);
+
+    Rectangle listRect = { panel.x + 12.0f, ctrlY + 32.0f, panel.width - 24.0f,
+                           panel.y + panel.height - (ctrlY + 32.0f) - 24.0f };
+    DrawRectangleRounded(listRect, 0.04f, 4, (Color){ 15, 19, 28, 255 });
+    DrawRectangleRoundedLinesEx(listRect, 0.04f, 4, 1.0f, Fade(WHITE, 0.1f));
+
+    const float rowH = 26.0f;
+    BeginScissorMode((int)listRect.x + 2, (int)listRect.y + 2, (int)listRect.width - 10, (int)listRect.height - 4);
+    for (int i = 0; i < ctx->playlistCount; i++) {
+        float ry = listRect.y + i * rowH - ctx->playlistScrollY;
+        if (ry + rowH < listRect.y || ry > listRect.y + listRect.height) continue;
+
+        Rectangle itemRect = { listRect.x + 4.0f, ry + 1.0f, listRect.width - 14.0f, rowH - 2.0f };
+        bool isPlaying = (i == ctx->playlistIndex);
+        bool hoverRow = CheckCollisionPointRec(mouse, listRect) && CheckCollisionPointRec(mouse, itemRect);
+
+        if (isPlaying) {
+            DrawRectangleRounded(itemRect, 0.2f, 4, (Color){ 26, 62, 86, 255 });
+            DrawRectangleRoundedLinesEx(itemRect, 0.2f, 4, 1.0f, (Color){ 0, 225, 255, 255 });
+        } else if (hoverRow) {
+            DrawRectangleRounded(itemRect, 0.2f, 4, (Color){ 28, 36, 52, 255 });
+        }
+
+        const char* prefix = isPlaying ? ">" : TextFormat("%02d", i + 1);
+        DrawText(prefix, (int)itemRect.x + 6, (int)itemRect.y + 6, 12,
+                 isPlaying ? (Color){ 0, 235, 255, 255 } : (Color){ 125, 140, 165, 255 });
+
+        Rectangle btnDel = { listRect.x + listRect.width - 32.0f, ry + 3.0f, 22.0f, rowH - 6.0f };
+        bool hoverDel = CheckCollisionPointRec(mouse, listRect) && CheckCollisionPointRec(mouse, btnDel);
+        if (hoverDel) {
+            DrawRectangleRounded(btnDel, 0.3f, 3, Fade(RED, 0.35f));
+        }
+        DrawText("x", (int)btnDel.x + 7, (int)btnDel.y + 3, 12, hoverDel ? WHITE : (Color){ 140, 150, 170, 255 });
+    }
+    EndScissorMode();
+
+    // 每行歌曲名独立 Scissor（避免嵌套）
+    for (int i = 0; i < ctx->playlistCount; i++) {
+        float ry = listRect.y + i * rowH - ctx->playlistScrollY;
+        if (ry + rowH < listRect.y || ry > listRect.y + listRect.height) continue;
+        float clipTop = fmaxf(listRect.y + 2.0f, ry);
+        float clipBot = fminf(listRect.y + listRect.height - 2.0f, ry + rowH);
+        if (clipBot <= clipTop) continue;
+
+        bool isPlaying = (i == ctx->playlistIndex);
+        BeginScissorMode((int)listRect.x + 30, (int)clipTop, (int)listRect.width - 68, (int)(clipBot - clipTop));
+        DrawText(ctx->playlist[i].name, (int)listRect.x + 32, (int)ry + 7, 13,
+                 isPlaying ? WHITE : (Color){ 200, 212, 232, 255 });
+        EndScissorMode();
+    }
+
+    float contentH = ctx->playlistCount * rowH;
+    if (contentH > listRect.height) {
+        float trackH = listRect.height - 8.0f;
+        float thumbH = fmaxf(24.0f, trackH * (listRect.height / contentH));
+        float maxScroll = contentH - listRect.height;
+        float ratio = (maxScroll > 0.0f) ? (ctx->playlistScrollY / maxScroll) : 0.0f;
+        float thumbY = listRect.y + 4.0f + (trackH - thumbH) * ratio;
+        DrawRectangleRounded((Rectangle){ listRect.x + listRect.width - 6.0f, thumbY, 4.0f, thumbH },
+                             0.5f, 2, (Color){ 105, 225, 175, 180 });
+    }
+
+    if (ctx->playlistCount == 0) {
+        DrawText("Playlist empty - click OPEN [O] or drop MIDI", (int)listRect.x + 16, (int)listRect.y + 18, 12, (Color){ 130, 140, 160, 255 });
+    }
+
+    DrawText("Click track to play | [/] Prev/Next | L Mode | P Close",
+             (int)panel.x + 14, (int)(panel.y + panel.height - 19.0f), 11, (Color){ 130, 145, 170, 255 });
+}
+
+static void DrawFileBrowser(const AppContext* ctx) {
+    if (!ctx->showFileBrowser) return;
+
+    // 柔和遮罩背景
+    DrawRectangle(0, (int)HUD_HEIGHT, SCREEN_WIDTH, (int)(SCREEN_HEIGHT - HUD_HEIGHT), Fade(BLACK, 0.45f));
+
+    Rectangle modal = GetFileBrowserRect();
+    Vector2 mouse = GetMousePosition();
+
+    DrawRectangleRounded((Rectangle){ modal.x + 5, modal.y + 5, modal.width, modal.height }, 0.03f, 8, Fade(BLACK, 0.65f));
+    DrawRectangleRounded(modal, 0.03f, 8, (Color){ 14, 18, 29, 244 });
+    DrawRectangleRoundedLinesEx(modal, 0.03f, 8, 1.5f, (Color){ 140, 180, 255, 200 });
+
+    DrawText("OPEN MIDI / FOLDER / SOUNDFONT", (int)modal.x + 14, (int)modal.y + 13, 15, (Color){ 165, 205, 255, 255 });
+    Rectangle btnClose = { modal.x + modal.width - 38.0f, modal.y + 9.0f, 26.0f, 24.0f };
+    DrawHudButton(btnClose, "X", false, (Color){ 255, 90, 90, 255 }, mouse);
+    DrawLine((int)modal.x + 10, (int)modal.y + 37, (int)(modal.x + modal.width - 10), (int)modal.y + 37, Fade(WHITE, 0.12f));
+
+    // 目录导航行：[..] + 盘符 + 当前路径
+    float barY = modal.y + 42.0f;
+    Rectangle btnUp = { modal.x + 12.0f, barY, 44.0f, 24.0f };
+    DrawHudButton(btnUp, "..", false, (Color){ 0, 210, 255, 255 }, mouse);
+
+    float pathX = btnUp.x + btnUp.width + 8.0f;
+#ifdef _WIN32
+    for (int i = 0; i < ctx->availableDriveCount; i++) {
+        Rectangle dBtn = { pathX, barY, 26.0f, 24.0f };
+        bool isCurDrive = (toupper((unsigned char)ctx->browserDir[0]) == ctx->availableDrives[i] && ctx->browserDir[1] == ':');
+        DrawHudButton(dBtn, TextFormat("%c:", ctx->availableDrives[i]), isCurDrive, (Color){ 0, 210, 255, 255 }, mouse);
+        pathX += 30.0f;
+    }
+    pathX += 4.0f;
+#endif
+
+    Rectangle pathBox = { pathX, barY, modal.x + modal.width - 12.0f - pathX, 24.0f };
+    DrawRectangleRounded(pathBox, 0.2f, 4, (Color){ 20, 25, 38, 255 });
+    DrawRectangleRoundedLinesEx(pathBox, 0.2f, 4, 1.0f, Fade(WHITE, 0.12f));
+    BeginScissorMode((int)pathBox.x + 6, (int)pathBox.y, (int)pathBox.width - 12, (int)pathBox.height);
+    DrawText(ctx->browserDir, (int)pathBox.x + 8, (int)pathBox.y + 6, 12, (Color){ 200, 215, 238, 255 });
+    EndScissorMode();
+
+    // 操作栏：递归开关 + 导入当前文件夹 + 统计提示
+    float actionY = barY + 30.0f;
+    Rectangle btnSubdirs = { modal.x + 12.0f, actionY, 134.0f, 24.0f };
+    Rectangle btnImportFolder = { btnSubdirs.x + btnSubdirs.width + 8.0f, actionY, 182.0f, 24.0f };
+    DrawHudButton(btnSubdirs, ctx->browserRecursive ? "SUBDIRS: ON" : "SUBDIRS: OFF",
+                  ctx->browserRecursive, (Color){ 255, 195, 75, 255 }, mouse);
+    const char* importLabel = ctx->browserRecursive
+                                  ? "IMPORT ALL (SUBDIRS)"
+                                  : TextFormat("IMPORT FOLDER (%d)", ctx->browserFolderMidiCount);
+    DrawHudButton(btnImportFolder, importLabel, ctx->browserFolderMidiCount > 0 || ctx->browserRecursive,
+                  (Color){ 105, 235, 175, 255 }, mouse);
+
+    DrawText("Click [DIR] to enter | [.mid] appends & plays | [.sf2] swaps SoundFont",
+             (int)(btnImportFolder.x + btnImportFolder.width + 12.0f), (int)actionY + 6, 12, (Color){ 145, 160, 185, 255 });
+
+    // 文件列表区域
+    Rectangle listRect = { modal.x + 12.0f, actionY + 32.0f, modal.width - 24.0f,
+                           modal.y + modal.height - (actionY + 32.0f) - 26.0f };
+    DrawRectangleRounded(listRect, 0.03f, 4, (Color){ 15, 19, 28, 255 });
+    DrawRectangleRoundedLinesEx(listRect, 0.03f, 4, 1.0f, Fade(WHITE, 0.1f));
+
+    const float rowH = 26.0f;
+    BeginScissorMode((int)listRect.x + 2, (int)listRect.y + 2, (int)listRect.width - 10, (int)listRect.height - 4);
+    for (int i = 0; i < ctx->browserEntryCount; i++) {
+        float ry = listRect.y + i * rowH - ctx->browserScrollY;
+        if (ry + rowH < listRect.y || ry > listRect.y + listRect.height) continue;
+
+        const BrowseEntry* e = &ctx->browserEntries[i];
+        Rectangle itemRect = { listRect.x + 4.0f, ry + 1.0f, listRect.width - 14.0f, rowH - 2.0f };
+        bool hovered = CheckCollisionPointRec(mouse, listRect) && CheckCollisionPointRec(mouse, itemRect);
+        bool isCurMid = (e->kind == BROWSE_MID && PathsEqual(e->path, ctx->currentMidPath));
+
+        if (isCurMid) {
+            DrawRectangleRounded(itemRect, 0.2f, 4, (Color){ 26, 62, 86, 255 });
+            DrawRectangleRoundedLinesEx(itemRect, 0.2f, 4, 1.0f, (Color){ 0, 220, 255, 255 });
+        } else if (hovered) {
+            DrawRectangleRounded(itemRect, 0.2f, 4, (Color){ 30, 38, 56, 255 });
+        }
+
+        const char* tag = "[DIR]";
+        Color tagCol = (Color){ 255, 205, 85, 255 };
+        if (e->kind == BROWSE_MID) {
+            tag = "[MID]";
+            tagCol = (Color){ 105, 235, 175, 255 };
+        } else if (e->kind == BROWSE_SF2) {
+            tag = "[SF2]";
+            tagCol = (Color){ 135, 215, 255, 255 };
+        }
+        DrawText(tag, (int)itemRect.x + 8, (int)itemRect.y + 6, 12, tagCol);
+        DrawText(e->name, (int)itemRect.x + 54, (int)itemRect.y + 6, 13,
+                 isCurMid ? WHITE : (Color){ 210, 220, 238, 255 });
+    }
+    EndScissorMode();
+
+    float contentH = ctx->browserEntryCount * rowH;
+    if (contentH > listRect.height) {
+        float trackH = listRect.height - 8.0f;
+        float thumbH = fmaxf(24.0f, trackH * (listRect.height / contentH));
+        float maxScroll = contentH - listRect.height;
+        float ratio = (maxScroll > 0.0f) ? (ctx->browserScrollY / maxScroll) : 0.0f;
+        float thumbY = listRect.y + 4.0f + (trackH - thumbH) * ratio;
+        DrawRectangleRounded((Rectangle){ listRect.x + listRect.width - 6.0f, thumbY, 4.0f, thumbH },
+                             0.5f, 2, (Color){ 140, 180, 255, 190 });
+    }
+
+    if (ctx->browserEntryCount == 0) {
+        DrawText("No subdirectories, MIDI, or SoundFont files here",
+                 (int)listRect.x + 16, (int)listRect.y + 18, 13, (Color){ 130, 140, 160, 255 });
+    }
+
+    DrawText("Wheel to scroll | Click outside or press ESC to close",
+             (int)modal.x + 14, (int)(modal.y + modal.height - 19.0f), 11, (Color){ 130, 145, 170, 255 });
+}
+
 // ============================================================================
 // 主入口
 // ============================================================================
 
 int main(int argc, char** argv) {
     const char* sf2Path = (argc > 1) ? argv[1] : "TimGM6mb.sf2";
-    const char* midPath = (argc > 2) ? argv[2] : "LightningStrikes.mid";
+    int midiArgCount = (argc > 2) ? (argc - 2) : 0;
+    char** midiArgs = (argc > 2) ? &argv[2] : NULL;
 
     AppContext app = {0};
-    if (!InitAppContext(&app, sf2Path, midPath)) {
+    if (!InitAppContext(&app, sf2Path, midiArgCount, midiArgs)) {
         return 1;
     }
     g_AudioCtx = &app;
@@ -2096,7 +2938,9 @@ int main(int argc, char** argv) {
         DrawWaterfallAndParticles(&app);
         DrawPianoKeyboard(&app);
         DrawHudAndSeekBar(&app, seekBarRect, isHoverSeek, dt);
+        DrawPlaylistPanel(&app);
         DrawTimbrePanel(&app);
+        DrawFileBrowser(&app);
         EndDrawing();
     }
 
